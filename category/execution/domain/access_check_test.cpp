@@ -27,8 +27,11 @@
 #include <category/execution/ethereum/chain/genesis_state.hpp>
 #include <category/execution/ethereum/core/account.hpp>
 #include <category/execution/ethereum/core/block.hpp>
+#include <category/execution/ethereum/core/contract/abi_encode.hpp>
+#include <category/execution/ethereum/core/contract/abi_signatures.hpp>
 #include <category/execution/ethereum/core/receipt.hpp>
 #include <category/execution/ethereum/core/transaction.hpp>
+#include <category/execution/ethereum/create_contract_address.hpp>
 #include <category/execution/ethereum/db/test/commit_simple.hpp>
 #include <category/execution/ethereum/db/trie_db.hpp>
 #include <category/execution/ethereum/db/util.hpp>
@@ -38,12 +41,15 @@
 #include <category/execution/ethereum/state2/block_state.hpp>
 #include <category/execution/ethereum/state2/state_deltas.hpp>
 #include <category/execution/ethereum/state3/state.hpp>
+#include <category/execution/ethereum/trace/call_frame.hpp>
 #include <category/execution/ethereum/trace/call_tracer.hpp>
 #include <category/execution/ethereum/trace/state_tracer.hpp>
 #include <category/execution/ethereum/types/incarnation.hpp>
 #include <category/execution/monad/chain/monad_chain.hpp>
 #include <category/mpt/db.hpp>
 #include <category/vm/code.hpp>
+#include <category/vm/evm/call_status.hpp>
+#include <category/vm/evm/message.hpp>
 #include <category/vm/evm/monad/revision.h>
 #include <category/vm/evm/traits.hpp>
 #include <category/vm/vm.hpp>
@@ -199,11 +205,11 @@ namespace
 
     Transaction transaction(
         std::optional<Address> const to, byte_string data = {},
-        uint64_t const gas_limit = 300'000)
+        uint64_t const gas_limit = 300'000, uint64_t const nonce = 0)
     {
         return Transaction{
             .sc = {.signature = {.r = 1, .s = 1}, .chain_id = DOMAIN},
-            .nonce = 0,
+            .nonce = nonce,
             .max_fee_per_gas = DOMAIN_GAS_PRICE,
             .gas_limit = gas_limit,
             .to = to,
@@ -220,7 +226,8 @@ namespace
         BlockHashBufferFinalized block_hashes;
         BlockState block_state{tdb, vm};
 
-        DomainAccessCheckTest()
+        explicit DomainAccessCheckTest(vm::VM::Mode const mode = vm::VM::Dual)
+            : vm{mode}
         {
             StateDeltas accounts;
             Code code;
@@ -283,7 +290,8 @@ namespace
         // domain's call frames are checked against the spoke.
         Receipt execute(
             Address const &sender, Transaction const &tx,
-            ChainKind const chain_kind = ChainKind::PrivateDomain)
+            ChainKind const chain_kind = ChainKind::PrivateDomain,
+            std::vector<CallFrame> *const call_frames = nullptr)
         {
             DerivedDomainBlock const derived{
                 .number = NUMBER,
@@ -308,7 +316,13 @@ namespace
                 .authorities = authorities,
                 .mode = LiveExecution{chain_kind}};
             std::vector<std::unique_ptr<CallTracerBase>> call_tracers;
-            call_tracers.push_back(std::make_unique<NoopCallTracer>());
+            if (call_frames != nullptr) {
+                call_tracers.push_back(std::make_unique<CallTracer>(
+                    derived.transactions[0], *call_frames));
+            }
+            else {
+                call_tracers.push_back(std::make_unique<NoopCallTracer>());
+            }
             std::vector<std::unique_ptr<trace::StateTracer>> state_tracers;
             state_tracers.push_back(
                 std::make_unique<trace::StateTracer>(std::monostate{}));
@@ -331,6 +345,28 @@ namespace
             EXPECT_TRUE(receipts.has_value());
             EXPECT_EQ(receipts.value().size(), 1);
             return std::move(receipts.value()[0]);
+        }
+
+        void set_code(Address const &address, byte_string const &bytes)
+        {
+            State state{block_state, Incarnation{NUMBER, 0}};
+            if (!state.account_exists(address)) {
+                state.create_contract(address);
+            }
+            state.set_code(address, bytes);
+            EXPECT_TRUE(block_state.can_merge(state));
+            block_state.merge(state);
+        }
+
+        void set_storage_slot(
+            Address const &address, bytes32_t const &key,
+            bytes32_t const &value)
+        {
+            State state{block_state, Incarnation{NUMBER, 0}};
+            EXPECT_TRUE(state.account_exists(address));
+            state.set_storage(address, key, value);
+            EXPECT_TRUE(block_state.can_merge(state));
+            block_state.merge(state);
         }
 
         bytes32_t storage(Address const &address, uint64_t const slot)
@@ -483,3 +519,652 @@ TEST_F(DomainAccessCheckTest, frame_without_gas_for_its_check_is_denied)
     EXPECT_EQ(one_short.status, 0);
     EXPECT_EQ(enough.status, 1);
 }
+
+namespace
+{
+    byte_string encode_can_call_calldata(
+        Address const &caller, Address const &context,
+        byte_string_view const data = {})
+    {
+        constexpr uint32_t selector =
+            abi_encode_selector("canCall(address,address,bytes)");
+        byte_string calldata{
+            static_cast<uint8_t>(selector >> 24),
+            static_cast<uint8_t>(selector >> 16),
+            static_cast<uint8_t>(selector >> 8),
+            static_cast<uint8_t>(selector)};
+        AbiEncoder encoder;
+        encoder.add_address(caller);
+        encoder.add_address(context);
+        encoder.add_bytes(data);
+        calldata += encoder.encode_final();
+        return calldata;
+    }
+
+    bytes32_t caller_context_slot(Address const &caller, Address const &context)
+    {
+        return to_bytes(keccak256(word(caller) + word(context)));
+    }
+
+    // Reverts with 32-byte word(CALLER) unless CALLER == ADDRESS; returns
+    // (ORIGIN == expected_origin) && (calldataload(4) ==
+    // sload(calldataload(36))).
+    byte_string self_only_spoke_by_context_slot(Address const &expected_origin)
+    {
+        byte_string code{
+            0x33,
+            0x30,
+            0x14,
+            0x60,
+            0x0d,
+            0x57,
+            0x33,
+            0x5f,
+            0x52,
+            0x60,
+            0x20,
+            0x5f,
+            0xfd,
+            0x5b,
+            0x32,
+            0x73};
+        code.append(expected_origin.bytes, sizeof(expected_origin.bytes));
+        code.append(byte_string{
+            0x14,
+            0x60,
+            0x04,
+            0x35,
+            0x60,
+            0x24,
+            0x35,
+            0x54,
+            0x14,
+            0x16,
+            0x5f,
+            0x52,
+            0x60,
+            0x20,
+            0x5f,
+            0xf3});
+        return code;
+    }
+
+    // Reverts unless CALLER == ADDRESS; returns
+    // (ORIGIN == expected_origin) &&
+    // (sload(keccak256(calldataload(4) || calldataload(36))) == 1).
+    byte_string
+    self_only_spoke_by_caller_and_context(Address const &expected_origin)
+    {
+        byte_string code{
+            0x33,
+            0x30,
+            0x14,
+            0x60,
+            0x09,
+            0x57,
+            0x5f,
+            0x5f,
+            0xfd,
+            0x5b,
+            0x32,
+            0x73};
+        code.append(expected_origin.bytes, sizeof(expected_origin.bytes));
+        code.append(byte_string{0x14, 0x60, 0x04, 0x35, 0x5f, 0x52, 0x60,
+                                0x24, 0x35, 0x60, 0x20, 0x52, 0x60, 0x40,
+                                0x5f, 0x20, 0x54, 0x60, 0x01, 0x14, 0x16,
+                                0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3});
+        return code;
+    }
+
+    // Runs the code of the address in its calldata via CALLCODE with all its
+    // gas, and ignores the outcome.
+    byte_string const CALLCODER_CODE{
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x35, 0x5a, 0xf2, 0x50, 0x00};
+
+    // Takes salt = calldataload(0) and initcode = calldata[32..], runs
+    // CREATE2, and stores the created address in slot 0.
+    byte_string const CREATE2_FACTORY_CODE{
+        0x60,
+        0x20,
+        0x36,
+        0x03,
+        0x80,
+        0x60,
+        0x20,
+        0x5f,
+        0x37,
+        0x5f,
+        0x35,
+        0x90,
+        0x5f,
+        0x5f,
+        0xf5,
+        0x5f,
+        0x55,
+        0x00};
+
+    // Policy that accepts any target on acceptPolicyTarget (returning its
+    // 4-byte selector left-aligned) and on canCall returns (CALLER ==
+    // DOMAIN_SPOKE) && (calldataload(4) == sload(0)).
+    byte_string accepting_only_spoke_policy()
+    {
+        byte_string code{0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0xf0, 0xf9,
+                         0x67, 0xe8, 0x14, 0x60, 0x1c, 0x57, 0x5f, 0x35,
+                         0x60, 0xe0, 0x1c, 0x60, 0xe0, 0x1b, 0x5f, 0x52,
+                         0x60, 0x20, 0x5f, 0xf3, 0x5b, 0x33, 0x73};
+        code.append(DOMAIN_SPOKE.bytes, sizeof(DOMAIN_SPOKE.bytes));
+        code.append(byte_string{
+            0x14,
+            0x60,
+            0x04,
+            0x35,
+            0x5f,
+            0x54,
+            0x14,
+            0x16,
+            0x5f,
+            0x52,
+            0x60,
+            0x20,
+            0x5f,
+            0xf3});
+        return code;
+    }
+
+    // Calls CALLER (with empty calldata) and stores (success + 1) in slot 0.
+    byte_string const CALLBACK_CHECKER_CODE{
+        0x5f,
+        0x5f,
+        0x5f,
+        0x5f,
+        0x5f,
+        0x33,
+        0x5a,
+        0xf1,
+        0x60,
+        0x01,
+        0x01,
+        0x5f,
+        0x55,
+        0x00};
+
+    // Initcode that calls DOMAIN_SPOKE.selfRegisterPolicy(owner, policy),
+    // reverts if registration fails, and then calls callback_target.
+    byte_string self_register_and_call_initcode(
+        Address const &owner, Address const &policy,
+        Address const &callback_target)
+    {
+        constexpr uint32_t selector =
+            abi_encode_selector("selfRegisterPolicy(address,address)");
+        byte_string code{
+            0x63,
+            static_cast<uint8_t>(selector >> 24),
+            static_cast<uint8_t>(selector >> 16),
+            static_cast<uint8_t>(selector >> 8),
+            static_cast<uint8_t>(selector),
+            0x60,
+            0xe0,
+            0x1b,
+            0x5f,
+            0x52,
+            0x73};
+        code.append(owner.bytes, sizeof(owner.bytes));
+        code.append(byte_string{0x60, 0x04, 0x52, 0x73});
+        code.append(policy.bytes, sizeof(policy.bytes));
+        code.append(byte_string{
+            0x60, 0x24, 0x52, 0x5f, 0x5f, 0x60, 0x44, 0x5f, 0x5f, 0x73});
+        code.append(DOMAIN_SPOKE.bytes, sizeof(DOMAIN_SPOKE.bytes));
+        code.append(byte_string{0x5a, 0xf1});
+        auto const after_revert = static_cast<uint8_t>(code.size() + 6);
+        code.append(byte_string{
+            0x60,
+            after_revert,
+            0x57,
+            0x5f,
+            0x5f,
+            0xfd,
+            0x5b,
+            0x5f,
+            0x5f,
+            0x5f,
+            0x5f,
+            0x5f,
+            0x73});
+        code.append(callback_target.bytes, sizeof(callback_target.bytes));
+        code.append(byte_string{0x5a, 0xf1, 0x50, 0x00});
+        return code;
+    }
+
+    // Forwards its calldata directly to DOMAIN_SPOKE using `call_opcode`
+    // (CALL = 0xf1 or STATICCALL = 0xfa) and stores (success + 1) in slot 0,
+    // RETURNDATASIZE in slot 1, and the first 32 bytes of returndata
+    // (zero-padded) in slot 2.
+    byte_string direct_spoke_caller_code(uint8_t const call_opcode)
+    {
+        byte_string code{0x36, 0x5f, 0x5f, 0x37, 0x5f, 0x5f, 0x36, 0x5f};
+        if (call_opcode == 0xf1) {
+            code.push_back(0x5f); // value = 0 for CALL
+        }
+        code.push_back(0x73);
+        code.append(DOMAIN_SPOKE.bytes, sizeof(DOMAIN_SPOKE.bytes));
+        code.push_back(0x5a);
+        code.push_back(call_opcode);
+        // sstore(0, success + 1); sstore(1, returndatasize)
+        byte_string const store_status{
+            0x60, 0x01, 0x01, 0x5f, 0x55, 0x3d, 0x60, 0x01, 0x55};
+        code.append(store_status);
+        // mstore(0, 0); returndatacopy(0, 0, returndatasize)
+        byte_string const copy_returndata{
+            0x5f, 0x5f, 0x52, 0x3d, 0x5f, 0x5f, 0x3e};
+        code.append(copy_returndata);
+        // sstore(2, mload(0)); stop
+        byte_string const store_word{0x5f, 0x51, 0x60, 0x02, 0x55, 0x00};
+        code.append(store_word);
+        return code;
+    }
+
+    struct DomainAccessCheckVmModeTest
+        : public DomainAccessCheckTest
+        , public ::testing::WithParamInterface<vm::VM::Mode>
+    {
+        DomainAccessCheckVmModeTest()
+            : DomainAccessCheckTest{GetParam()}
+        {
+        }
+    };
+}
+
+// Implicit checks invoke DomainSpoke.canCall with CALLER == DOMAIN_SPOKE and
+// the outer caller in calldata, so direct external calls fail a self-call
+// check.
+TEST_P(
+    DomainAccessCheckVmModeTest,
+    check_calls_spoke_as_itself_with_real_caller_arg)
+{
+    // Reverts unless CALLER == ADDRESS; returns (calldataload(4) == MEMBER).
+    byte_string self_only_spoke{
+        0x33,
+        0x30,
+        0x14,
+        0x60,
+        0x09,
+        0x57,
+        0x5f,
+        0x5f,
+        0xfd,
+        0x5b,
+        0x60,
+        0x04,
+        0x35,
+        0x73};
+    self_only_spoke.append(MEMBER.bytes, sizeof(MEMBER.bytes));
+    self_only_spoke.append(
+        byte_string{0x14, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3});
+    set_code(DOMAIN_SPOKE, self_only_spoke);
+
+    auto const admitted = execute(MEMBER, transaction(OPEN));
+    EXPECT_EQ(admitted.status, 1);
+    EXPECT_EQ(storage(OPEN, 1), bytes32_t{1});
+
+    auto const denied = execute(STRANGER, transaction(OPEN));
+    EXPECT_EQ(denied.status, 0);
+    EXPECT_EQ(storage(OPEN, 1), bytes32_t{1});
+
+    // Direct call with canonical ABI-encoded canCall(address,address,bytes)
+    // sees CALLER == MEMBER != DOMAIN_SPOKE and reverts.
+    auto const direct_calldata = encode_can_call_calldata(MEMBER, OPEN);
+    auto const direct =
+        execute(MEMBER, transaction(DOMAIN_SPOKE, direct_calldata, 300'000, 1));
+    EXPECT_EQ(direct.status, 0);
+}
+
+// A policy enforcing msg.sender == DOMAIN_SPOKE admits MEMBER and denies
+// STRANGER during implicit checks.
+TEST_P(
+    DomainAccessCheckVmModeTest,
+    policy_enforcing_caller_is_spoke_works_with_implicit_check)
+{
+    Address const ONLY_SPOKE_POLICY{0xa8};
+    // Returns (CALLER == DOMAIN_SPOKE) && (calldataload(4) == sload(0)).
+    byte_string policy_code{0x33, 0x73};
+    policy_code.append(DOMAIN_SPOKE.bytes, sizeof(DOMAIN_SPOKE.bytes));
+    policy_code.append(byte_string{
+        0x14,
+        0x60,
+        0x04,
+        0x35,
+        0x5f,
+        0x54,
+        0x14,
+        0x16,
+        0x5f,
+        0x52,
+        0x60,
+        0x20,
+        0x5f,
+        0xf3});
+    set_code(ONLY_SPOKE_POLICY, policy_code);
+    set_storage_slot(ONLY_SPOKE_POLICY, bytes32_t{}, to_bytes(word(MEMBER)));
+    set_storage_slot(
+        DOMAIN_SPOKE,
+        access_policy_slot(GUARDED),
+        to_bytes(word(ONLY_SPOKE_POLICY)));
+
+    auto const admitted = execute(MEMBER, transaction(GUARDED));
+    EXPECT_EQ(admitted.status, 1);
+    EXPECT_EQ(storage(GUARDED, 1), bytes32_t{1});
+
+    auto const denied = execute(STRANGER, transaction(GUARDED));
+    EXPECT_EQ(denied.status, 0);
+    EXPECT_EQ(storage(GUARDED, 1), bytes32_t{1});
+}
+
+// DELEGATECALL triggers two implicit checks (for msg.recipient and
+// msg.code_address); both invoke the spoke with CALLER == DOMAIN_SPOKE,
+// ORIGIN == tx sender, and outer msg.sender in calldata.
+TEST_P(
+    DomainAccessCheckVmModeTest, delegatecall_double_check_uses_spoke_as_caller)
+{
+    set_code(DOMAIN_SPOKE, self_only_spoke_by_context_slot(MEMBER));
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(DELEGATOR)), to_bytes(word(MEMBER)));
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(GUARDED)), to_bytes(word(MEMBER)));
+
+    auto const admitted =
+        execute(MEMBER, transaction(DELEGATOR, word(GUARDED), 300'000, 0));
+    EXPECT_EQ(admitted.status, 1);
+    EXPECT_EQ(storage(DELEGATOR, 1), bytes32_t{1});
+
+    // Denying the code_address context while admitting DELEGATOR blocks the
+    // delegated frame, proving the second check ran with context == GUARDED.
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(GUARDED)), to_bytes(word(STRANGER)));
+    auto const denied =
+        execute(MEMBER, transaction(DELEGATOR, word(GUARDED), 300'000, 1));
+    EXPECT_EQ(denied.status, 1);
+    EXPECT_EQ(storage(DELEGATOR, 1), bytes32_t{1});
+}
+
+// Nested inner calls (depth > 0) and calls from CREATE initcode invoke the
+// spoke with CALLER == DOMAIN_SPOKE, ORIGIN == tx sender, and calldata caller
+// equal to the immediate caller (not tx.origin and not DOMAIN_SPOKE).
+TEST_P(
+    DomainAccessCheckVmModeTest,
+    inner_call_and_create_use_spoke_as_caller_and_real_caller_arg)
+{
+    set_code(DOMAIN_SPOKE, self_only_spoke_by_context_slot(MEMBER));
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(FORWARDER)), to_bytes(word(MEMBER)));
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(OPEN)), to_bytes(word(FORWARDER)));
+
+    auto const forwarded =
+        execute(MEMBER, transaction(FORWARDER, word(OPEN), 300'000, 0));
+    EXPECT_EQ(forwarded.status, 1);
+    EXPECT_EQ(storage(OPEN, 1), bytes32_t{1});
+    EXPECT_EQ(storage(FORWARDER, 2), bytes32_t{7});
+
+    // Initcode calling OPEN passes the newly created contract as calldata
+    // caller while ORIGIN remains MEMBER.
+    Address const created = create_contract_address(MEMBER, 1);
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(OPEN)), to_bytes(word(created)));
+    auto const created_admitted = execute(
+        MEMBER, transaction(std::nullopt, calling_initcode(OPEN), 300'000, 1));
+    EXPECT_EQ(created_admitted.status, 1);
+    EXPECT_EQ(storage(OPEN, 1), bytes32_t{2});
+
+    // Allowing only tx.origin (MEMBER) denies a subsequent CREATE inner call.
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(OPEN)), to_bytes(word(MEMBER)));
+    auto const created_denied = execute(
+        MEMBER, transaction(std::nullopt, calling_initcode(OPEN), 300'000, 2));
+    EXPECT_EQ(created_denied.status, 1);
+    EXPECT_EQ(storage(OPEN, 1), bytes32_t{2});
+}
+
+// Contract-initiated direct CALL and STATICCALL to DOMAIN_SPOKE.canCall pass
+// the outer implicit check into DOMAIN_SPOKE, then revert inside DOMAIN_SPOKE
+// because CALLER == calling_contract != DOMAIN_SPOKE.
+TEST_P(
+    DomainAccessCheckVmModeTest,
+    contract_direct_call_and_staticcall_to_spoke_revert)
+{
+    Address const CALL_PROXY{0xa9};
+    Address const STATICCALL_PROXY{0xaa};
+    set_code(DOMAIN_SPOKE, self_only_spoke_by_context_slot(MEMBER));
+    set_code(CALL_PROXY, direct_spoke_caller_code(0xf1));
+    set_code(STATICCALL_PROXY, direct_spoke_caller_code(0xfa));
+
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(CALL_PROXY)), to_bytes(word(MEMBER)));
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(STATICCALL_PROXY)), to_bytes(word(MEMBER)));
+
+    auto const direct_calldata = encode_can_call_calldata(MEMBER, OPEN);
+
+    // Admit entering DOMAIN_SPOKE from CALL_PROXY so the implicit check
+    // succeeds and DOMAIN_SPOKE itself runs, reverting with word(CALL_PROXY).
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(DOMAIN_SPOKE)), to_bytes(word(CALL_PROXY)));
+    auto const via_call =
+        execute(MEMBER, transaction(CALL_PROXY, direct_calldata, 300'000, 0));
+    EXPECT_EQ(via_call.status, 1);
+    EXPECT_EQ(storage(CALL_PROXY, 0), bytes32_t{1});
+    EXPECT_EQ(storage(CALL_PROXY, 1), bytes32_t{32});
+    EXPECT_EQ(storage(CALL_PROXY, 2), to_bytes(word(CALL_PROXY)));
+
+    set_storage_slot(
+        DOMAIN_SPOKE,
+        to_bytes(word(DOMAIN_SPOKE)),
+        to_bytes(word(STATICCALL_PROXY)));
+    auto const via_staticcall = execute(
+        MEMBER, transaction(STATICCALL_PROXY, direct_calldata, 300'000, 1));
+    EXPECT_EQ(via_staticcall.status, 1);
+    EXPECT_EQ(storage(STATICCALL_PROXY, 0), bytes32_t{1});
+    EXPECT_EQ(storage(STATICCALL_PROXY, 1), bytes32_t{32});
+    EXPECT_EQ(storage(STATICCALL_PROXY, 2), to_bytes(word(STATICCALL_PROXY)));
+
+    // Negative control: when the implicit check denies entering DOMAIN_SPOKE,
+    // the inner call fails with empty returndata rather than spoke revert data.
+    set_storage_slot(DOMAIN_SPOKE, to_bytes(word(DOMAIN_SPOKE)), bytes32_t{});
+    auto const via_call_denied =
+        execute(MEMBER, transaction(CALL_PROXY, direct_calldata, 300'000, 2));
+    EXPECT_EQ(via_call_denied.status, 1);
+    EXPECT_EQ(storage(CALL_PROXY, 0), bytes32_t{1});
+    EXPECT_EQ(storage(CALL_PROXY, 1), bytes32_t{0});
+    EXPECT_EQ(storage(CALL_PROXY, 2), bytes32_t{0});
+}
+
+// CALLCODE and EIP-7702 delegated callees both trigger two implicit checks
+// (recipient and code_address) with CALLER == DOMAIN_SPOKE, ORIGIN == tx
+// sender, and effective outer msg.sender in calldata.
+TEST_P(
+    DomainAccessCheckVmModeTest,
+    callcode_and_delegated_callee_double_checks_use_spoke_as_caller)
+{
+    Address const CALLCODER{0xbb};
+    Address const DELEGATED_CALLEE{0xbc};
+    set_code(DOMAIN_SPOKE, self_only_spoke_by_caller_and_context(MEMBER));
+    set_code(CALLCODER, CALLCODER_CODE);
+    set_code(DELEGATED_CALLEE, delegation_to(GUARDED));
+
+    // CALLCODE: outer frame is (MEMBER, CALLCODER); inner CALLCODE frame is
+    // checked against (CALLCODER, CALLCODER) and (CALLCODER, GUARDED).
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(MEMBER, CALLCODER), bytes32_t{1});
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(CALLCODER, CALLCODER), bytes32_t{1});
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(CALLCODER, GUARDED), bytes32_t{1});
+
+    auto const callcode_ok =
+        execute(MEMBER, transaction(CALLCODER, word(GUARDED), 300'000, 0));
+    EXPECT_EQ(callcode_ok.status, 1);
+    EXPECT_EQ(storage(CALLCODER, 1), bytes32_t{1});
+
+    // Denying the code_address check blocks CALLCODE.
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(CALLCODER, GUARDED), bytes32_t{0});
+    auto const callcode_code_denied =
+        execute(MEMBER, transaction(CALLCODER, word(GUARDED), 300'000, 1));
+    EXPECT_EQ(callcode_code_denied.status, 1);
+    EXPECT_EQ(storage(CALLCODER, 1), bytes32_t{1});
+
+    // Restoring code_address and denying recipient context also blocks
+    // CALLCODE.
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(CALLCODER, GUARDED), bytes32_t{1});
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(CALLCODER, CALLCODER), bytes32_t{0});
+    auto const callcode_rec_denied =
+        execute(MEMBER, transaction(CALLCODER, word(GUARDED), 300'000, 2));
+    EXPECT_EQ(callcode_rec_denied.status, 1);
+    EXPECT_EQ(storage(CALLCODER, 1), bytes32_t{1});
+
+    // EIP-7702 delegated ordinary callee: checked against both
+    // (MEMBER, DELEGATED_CALLEE) and (MEMBER, GUARDED).
+    set_storage_slot(
+        DOMAIN_SPOKE,
+        caller_context_slot(MEMBER, DELEGATED_CALLEE),
+        bytes32_t{1});
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(MEMBER, GUARDED), bytes32_t{1});
+    auto const delegated_ok =
+        execute(MEMBER, transaction(DELEGATED_CALLEE, {}, 300'000, 3));
+    EXPECT_EQ(delegated_ok.status, 1);
+    EXPECT_EQ(storage(DELEGATED_CALLEE, 1), bytes32_t{1});
+
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(MEMBER, GUARDED), bytes32_t{0});
+    auto const delegated_code_denied =
+        execute(MEMBER, transaction(DELEGATED_CALLEE, {}, 300'000, 4));
+    EXPECT_EQ(delegated_code_denied.status, 0);
+    EXPECT_EQ(storage(DELEGATED_CALLEE, 1), bytes32_t{1});
+
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(MEMBER, GUARDED), bytes32_t{1});
+    set_storage_slot(
+        DOMAIN_SPOKE,
+        caller_context_slot(MEMBER, DELEGATED_CALLEE),
+        bytes32_t{0});
+    auto const delegated_rec_denied =
+        execute(MEMBER, transaction(DELEGATED_CALLEE, {}, 300'000, 5));
+    EXPECT_EQ(delegated_rec_denied.status, 0);
+    EXPECT_EQ(storage(DELEGATED_CALLEE, 1), bytes32_t{1});
+}
+
+// Calls originating in CREATE2 initcode invoke the spoke with
+// CALLER == DOMAIN_SPOKE, ORIGIN == tx sender, and calldata caller equal to
+// the newly created contract; policies registered via selfRegisterPolicy during
+// construction are enforced immediately on callbacks during initcode.
+TEST_P(
+    DomainAccessCheckVmModeTest,
+    create2_initcode_calls_and_constructor_registration_are_enforced)
+{
+    Address const CREATE2_FACTORY{0xbd};
+    Address const CALLBACK_CHECKER{0xbe};
+    Address const ACCEPTING_POLICY{0xbf};
+    set_code(CREATE2_FACTORY, CREATE2_FACTORY_CODE);
+    set_code(CALLBACK_CHECKER, CALLBACK_CHECKER_CODE);
+    set_code(ACCEPTING_POLICY, accepting_only_spoke_policy());
+
+    // Part 1: real pinned DOMAIN_SPOKE + selfRegisterPolicy during CREATE2
+    // initcode immediately governs callbacks into the contract under
+    // construction.
+    auto const reg_initcode = self_register_and_call_initcode(
+        MEMBER, ACCEPTING_POLICY, CALLBACK_CHECKER);
+    bytes32_t const salt_denied{1};
+    set_storage_slot(ACCEPTING_POLICY, bytes32_t{}, to_bytes(word(STRANGER)));
+    byte_string denied_input(salt_denied.bytes, sizeof(salt_denied.bytes));
+    denied_input += reg_initcode;
+    auto const reg_denied = execute(
+        MEMBER, transaction(CREATE2_FACTORY, denied_input, 1'000'000, 0));
+    EXPECT_EQ(reg_denied.status, 1);
+    EXPECT_EQ(storage(CALLBACK_CHECKER, 0), bytes32_t{1});
+
+    bytes32_t const salt_admitted{2};
+    set_storage_slot(
+        ACCEPTING_POLICY, bytes32_t{}, to_bytes(word(CALLBACK_CHECKER)));
+    byte_string admitted_input(
+        salt_admitted.bytes, sizeof(salt_admitted.bytes));
+    admitted_input += reg_initcode;
+    auto const reg_admitted = execute(
+        MEMBER, transaction(CREATE2_FACTORY, admitted_input, 1'000'000, 1));
+    EXPECT_EQ(reg_admitted.status, 1);
+    EXPECT_EQ(storage(CALLBACK_CHECKER, 0), bytes32_t{2});
+
+    // Part 2: self-only spoke verifies CREATE2 initcode subcalls pass the
+    // newly created contract as calldata caller with CALLER == DOMAIN_SPOKE
+    // and ORIGIN == MEMBER.
+    set_code(DOMAIN_SPOKE, self_only_spoke_by_caller_and_context(MEMBER));
+    set_storage_slot(
+        DOMAIN_SPOKE,
+        caller_context_slot(MEMBER, CREATE2_FACTORY),
+        bytes32_t{1});
+
+    auto const open_initcode = calling_initcode(OPEN);
+    bytes32_t const salt_open_ok{3};
+    Address const created_ok = create2_contract_address(
+        CREATE2_FACTORY, salt_open_ok, keccak256(open_initcode));
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(created_ok, OPEN), bytes32_t{1});
+    byte_string open_ok_input(salt_open_ok.bytes, sizeof(salt_open_ok.bytes));
+    open_ok_input += open_initcode;
+    auto const create2_ok = execute(
+        MEMBER, transaction(CREATE2_FACTORY, open_ok_input, 1'000'000, 2));
+    EXPECT_EQ(create2_ok.status, 1);
+    EXPECT_EQ(storage(CREATE2_FACTORY, 0), to_bytes(word(created_ok)));
+    EXPECT_EQ(storage(OPEN, 1), bytes32_t{1});
+
+    // Authorizing only MEMBER and CREATE2_FACTORY (not the new contract)
+    // denies the CREATE2 initcode call.
+    bytes32_t const salt_open_deny{4};
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(MEMBER, OPEN), bytes32_t{1});
+    set_storage_slot(
+        DOMAIN_SPOKE, caller_context_slot(CREATE2_FACTORY, OPEN), bytes32_t{1});
+    byte_string open_deny_input(
+        salt_open_deny.bytes, sizeof(salt_open_deny.bytes));
+    open_deny_input += open_initcode;
+    auto const create2_denied = execute(
+        MEMBER, transaction(CREATE2_FACTORY, open_deny_input, 1'000'000, 3));
+    EXPECT_EQ(create2_denied.status, 1);
+    EXPECT_EQ(storage(OPEN, 1), bytes32_t{1});
+}
+
+// CallTracer records the synthetic access-check frame with from ==
+// DOMAIN_SPOKE, to == DOMAIN_SPOKE, and Static flag, while the outer frame
+// preserves from == MEMBER.
+TEST_P(DomainAccessCheckVmModeTest, call_tracer_records_synthetic_spoke_sender)
+{
+    set_code(DOMAIN_SPOKE, self_only_spoke_by_context_slot(MEMBER));
+    set_storage_slot(
+        DOMAIN_SPOKE, to_bytes(word(OPEN)), to_bytes(word(MEMBER)));
+
+    std::vector<CallFrame> frames;
+    auto const receipt =
+        execute(MEMBER, transaction(OPEN), ChainKind::PrivateDomain, &frames);
+    EXPECT_EQ(receipt.status, 1);
+    ASSERT_GE(frames.size(), 2u);
+    EXPECT_EQ(frames[0].from, MEMBER);
+    ASSERT_TRUE(frames[0].to.has_value());
+    EXPECT_EQ(*frames[0].to, OPEN);
+    EXPECT_EQ(frames[0].depth, 0u);
+    EXPECT_EQ(frames[1].from, DOMAIN_SPOKE);
+    ASSERT_TRUE(frames[1].to.has_value());
+    EXPECT_EQ(*frames[1].to, DOMAIN_SPOKE);
+    EXPECT_EQ(frames[1].depth, 1u);
+    EXPECT_NE(frames[1].flags & std::to_underlying(vm::CallFlags::Static), 0u);
+    EXPECT_EQ(frames[1].status, CallStatus::Success);
+    EXPECT_EQ(frames[1].input, encode_can_call_calldata(MEMBER, OPEN));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    VmModes, DomainAccessCheckVmModeTest,
+    ::testing::Values(vm::VM::InterpreterOnly, vm::VM::CompilerOnly),
+    [](::testing::TestParamInfo<vm::VM::Mode> const &info) {
+        return info.param == vm::VM::InterpreterOnly ? "InterpreterOnly"
+                                                     : "CompilerOnly";
+    });
