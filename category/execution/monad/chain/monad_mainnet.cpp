@@ -84,9 +84,7 @@ uint256_t Monad14310::get_chain_id() const
 
 GenesisState Monad14310::get_genesis_state() const
 {
-    auto state = MonadMainnet::get_genesis_state();
-    state.alloc = MONAD_14310_ALLOC;
-    return state;
+    return {MonadMainnet::get_genesis_state().header, MONAD_14310_ALLOC};
 }
 
 MONAD_NAMESPACE_END
