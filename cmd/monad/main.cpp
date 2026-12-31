@@ -167,6 +167,7 @@ try {
          {"monad_devnet", CHAIN_CONFIG_MONAD_DEVNET},
          {"monad_testnet", CHAIN_CONFIG_MONAD_TESTNET},
          {"monad_mainnet", CHAIN_CONFIG_MONAD_MAINNET},
+         {"monad_14310", CHAIN_CONFIG_MONAD_14310},
          {"hive_net", CHAIN_CONFIG_HIVE_NET}};
 
     cli.add_option("--chain", chain_config, "select which chain config to run")
@@ -501,7 +502,8 @@ try {
                 chain_rlp_path);
         case CHAIN_CONFIG_MONAD_DEVNET:
         case CHAIN_CONFIG_MONAD_TESTNET:
-        case CHAIN_CONFIG_MONAD_MAINNET: {
+        case CHAIN_CONFIG_MONAD_MAINNET:
+        case CHAIN_CONFIG_MONAD_14310: {
             if (as_eth_blocks) {
                 return runloop_monad_ethblocks(
                     dynamic_cast<MonadChain const &>(*chain),

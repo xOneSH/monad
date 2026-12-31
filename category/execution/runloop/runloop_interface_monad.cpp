@@ -76,6 +76,7 @@ unsigned const nfibers = 256;
 unsigned const mainnet_chain_id = 143;
 unsigned const devnet_chain_id = 20143;
 unsigned const testnet_chain_id = 10143;
+unsigned const monad_14310_chain_id = 14310;
 
 std::unique_ptr<MonadChain> monad_chain_from_chain_id(uint64_t const chain_id)
 {
@@ -87,6 +88,9 @@ std::unique_ptr<MonadChain> monad_chain_from_chain_id(uint64_t const chain_id)
     }
     if (chain_id == testnet_chain_id) {
         return std::make_unique<MonadTestnet>();
+    }
+    if (chain_id == monad_14310_chain_id) {
+        return std::make_unique<Monad14310>();
     }
     MONAD_ABORT("invalid chain id");
 }

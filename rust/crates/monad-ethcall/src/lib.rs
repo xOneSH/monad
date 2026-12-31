@@ -26,6 +26,7 @@ pub enum ChainId {
     MonadTestnet,
     MonadDevnet,
     HiveNet,
+    Monad14310,
 }
 
 impl ChainId {
@@ -36,6 +37,7 @@ impl ChainId {
             Self::MonadTestnet => ffi::monad_chain_config_CHAIN_CONFIG_MONAD_TESTNET,
             Self::MonadDevnet => ffi::monad_chain_config_CHAIN_CONFIG_MONAD_DEVNET,
             Self::HiveNet => ffi::monad_chain_config_CHAIN_CONFIG_HIVE_NET,
+            Self::Monad14310 => ffi::monad_chain_config_CHAIN_CONFIG_MONAD_14310,
         }
     }
 }

@@ -33,4 +33,15 @@ struct MonadMainnet : MonadChain
     virtual GenesisState get_genesis_state() const override;
 };
 
+// Private network 14310: Mainnet rules and header, own id and allocation.
+struct Monad14310 : MonadMainnet
+{
+    virtual monad_revision
+    get_monad_revision(uint64_t timestamp) const override;
+
+    virtual uint256_t get_chain_id() const override;
+
+    virtual GenesisState get_genesis_state() const override;
+};
+
 MONAD_NAMESPACE_END
