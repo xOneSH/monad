@@ -27,4 +27,12 @@ inline constexpr char const *MONAD_MAINNET_ALLOC = R"(
 }
 )";
 
+inline constexpr char const *MONAD_14310_ALLOC = R"(
+{
+    "d7e117641de49d9cfaab2175d36049b6849013cd": {
+        "wei_balance": "100000000000000000000000000000"
+    }
+}
+)";
+
 MONAD_NAMESPACE_END

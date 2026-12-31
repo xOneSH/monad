@@ -40,6 +40,8 @@ std::unique_ptr<Chain> make_chain(monad_chain_config const chain_config)
         return std::make_unique<MonadTestnet>();
     case CHAIN_CONFIG_MONAD_MAINNET:
         return std::make_unique<MonadMainnet>();
+    case CHAIN_CONFIG_MONAD_14310:
+        return std::make_unique<Monad14310>();
     case CHAIN_CONFIG_HIVE_NET:
         return std::make_unique<HiveNet>();
     }
@@ -56,6 +58,8 @@ make_monad_chain(monad_chain_config const chain_config)
         return std::make_unique<MonadTestnet>();
     case CHAIN_CONFIG_MONAD_MAINNET:
         return std::make_unique<MonadMainnet>();
+    case CHAIN_CONFIG_MONAD_14310:
+        return std::make_unique<Monad14310>();
     case CHAIN_CONFIG_ETHEREUM_MAINNET:
     case CHAIN_CONFIG_HIVE_NET:
         MONAD_ABORT_PRINTF(

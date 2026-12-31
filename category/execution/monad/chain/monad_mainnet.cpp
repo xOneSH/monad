@@ -72,4 +72,19 @@ GenesisState MonadMainnet::get_genesis_state() const
     return {header, MONAD_MAINNET_ALLOC};
 }
 
+monad_revision Monad14310::get_monad_revision(uint64_t) const
+{
+    return MONAD_TEN; // newest revision active on Mainnet, from genesis
+}
+
+uint256_t Monad14310::get_chain_id() const
+{
+    return 14310;
+}
+
+GenesisState Monad14310::get_genesis_state() const
+{
+    return {MonadMainnet::get_genesis_state().header, MONAD_14310_ALLOC};
+}
+
 MONAD_NAMESPACE_END
